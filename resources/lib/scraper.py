@@ -20,6 +20,7 @@ from __future__ import division
 import logging
 import json
 import re
+import requests
 
 from urllib.parse import quote_plus
 
@@ -46,6 +47,7 @@ class SteamScraper(Scraper):
         constants.META_TAGS_ID
     ]
     supported_asset_list = [
+        constants.ASSET_BOXFRONT_ID,
         constants.ASSET_FANART_ID,
         constants.ASSET_BANNER_ID,
         constants.ASSET_SNAP_ID,
@@ -198,6 +200,55 @@ class SteamScraper(Scraper):
 
         online_data = json_data[candidate_id]['data']
         assets_list = []
+
+        if asset_info_id == constants.ASSET_BOXFRONT_ID:
+            # Steam library artwork uses the application ID rather than
+            # an artwork URL returned by the Store appdetails API.
+            app_id = str(candidate_id)
+
+            base_url = (
+                'https://shared.fastly.steamstatic.com/'
+                'store_item_assets/steam/apps/{}/'
+            ).format(app_id)
+
+            for filename, display_name in [
+                ('library_600x900_2x.jpg', 'Steam Library Poster 2x'),
+                ('library_600x900.jpg', 'Steam Library Poster')
+            ]:
+                image_url = base_url + filename
+
+                try:
+                    response = requests.head(
+                        image_url,
+                        timeout=5,
+                        allow_redirects=True
+                    )
+                    try:
+                        available = (
+                            response.status_code == 200 and
+                            response.headers.get('Content-Type', '').lower().startswith('image/')
+                        )
+                    finally:
+                        response.close()
+                except requests.RequestException as exc:
+                    self.logger.warning(
+                        'Steam poster availability check failed: {}'.format(exc)
+                    )
+                    continue
+
+                if not available:
+                    self.logger.debug(
+                        'Steam poster unavailable: {}'.format(filename)
+                    )
+                    continue
+
+                asset_data = self._new_assetdata_dic()
+                asset_data['asset_ID'] = asset_info_id
+                asset_data['display_name'] = display_name
+                asset_data['url_thumb'] = image_url
+                asset_data['url'] = image_url
+                assets_list.append(asset_data)
+
         if asset_info_id == constants.ASSET_TRAILER_ID:
             if 'movies' not in online_data:
                 return assets_list
@@ -206,10 +257,27 @@ class SteamScraper(Scraper):
 
             for movie in online_data['movies']:
                 url = ''
-                if 'mp4' in movie:
-                    url = movie['mp4']['max']
-                elif 'webm' in movie:
-                    url = movie['webm']['max']
+
+                # Legacy Steam trailer formats.
+                if movie.get('mp4'):
+                    url = movie['mp4'].get('max', '')
+                elif movie.get('webm'):
+                    url = movie['webm'].get('max', '')
+
+                # Modern Steam streaming formats.
+                if not url:
+                    url = movie.get('hls_h264', '')
+
+                if not url:
+                    url = movie.get('dash_h264', '')
+
+                if not url:
+                    self.logger.warning(
+                        'No supported trailer URL for "{}"'.format(
+                            movie.get('name', 'Unknown trailer')
+                        )
+                    )
+                    continue
 
                 asset_data = self._new_assetdata_dic()
                 asset_data['asset_ID'] = asset_info_id
@@ -267,7 +335,8 @@ class SteamScraper(Scraper):
         return io.get_URL_extension(image_url)
 
     def download_image(self, image_url, image_local_path: io.FileName):
-        if ".mp4" in image_url or ".webm" in image_url:
+        if any(ext in image_url.lower() for ext in (
+                '.mp4', '.webm', '.m3u8', '.mpd')):
             image_local_path.saveStrToFile(image_url)
             return image_local_path
         return super(SteamScraper, self).download_image(image_url, image_local_path)
@@ -320,7 +389,14 @@ class SteamScraper(Scraper):
     def _parse_metadata_year(self, online_data):
         if 'release_date' in online_data and 'date' in online_data['release_date'] and \
                 online_data['release_date']['date'] is not None:
-            year_str = online_data['release_date']['date'][-4]
+            date_str = str(online_data['release_date']['date']).strip()
+            year_str = (
+                date_str[-4:]
+                if len(date_str) >= 4 and
+                date_str[-4:].isdigit() and
+                1000 <= int(date_str[-4:]) <= 9999
+                else constants.DEFAULT_META_YEAR
+            )
         else:
             year_str = constants.DEFAULT_META_YEAR
         return year_str
@@ -376,12 +452,12 @@ class SteamScraper(Scraper):
             tags.append('online-pvp')
         if 24 in category_ids or 37 in category_ids or 39 in category_ids:
             tags.append('splitscreen')
+        if 39 in category_ids:
+            tags.append('splitscreen-co-op')
         if 18 in category_ids:
             tags.append('partial-controller-support')
         if 28 in category_ids:
             tags.append('controller-supported')
-        if 9 in category_ids:
-            tags.append('co-op')
         
         return tags
 

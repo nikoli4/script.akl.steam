@@ -97,7 +97,7 @@
                 </setting>
                 <setting id="akl.scraper.supported_assets" type="string" label="Assets supported by this scraper" help="">
                     <level>4</level>
-                    <default>fanart|banner|snap|trailer</default>
+                    <default>boxfront|fanart|banner|snap|trailer</default>
                 </setting>
                 <setting id="akl.scraper.friendlyname" type="string" label="Scraper friendlyname" help="">
                     <level>4</level>

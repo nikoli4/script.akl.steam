@@ -106,7 +106,25 @@ def launch_rom(args: addons.AklAddonArguments):
             executor_factory,
             execution_settings)
         
-        launcher.launch()
+
+        managed_launch_id = getattr(
+            args.args, 'managed_launch_id', None
+        )
+
+        if managed_launch_id is not None:
+            import xbmcvfs
+
+            addon_data_dir = xbmcvfs.translatePath(
+                'special://profile/addon_data/plugin.program.akl/'
+            )
+
+            launcher.start_managed_steam_helper(
+                managed_launch_id,
+                args.get_entity_id(),
+                addon_data_dir
+            )
+        else:
+            launcher.launch()
     except Exception as e:
         logger.error('Exception while executing ROM', exc_info=e)
         kodi.notify_error('Failed to execute ROM')
