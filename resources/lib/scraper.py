@@ -66,6 +66,7 @@ class SteamScraper(Scraper):
         self.cache_metadata = {}
         self.cache_assets = {}
         self.all_asset_cache = {}
+        self._prepared_artwork = None
 
         cache_dir = settings.getSettingAsFilePath('scraper_cache_dir')
         self.call_count = 0
@@ -133,32 +134,107 @@ class SteamScraper(Scraper):
     
     # This function may be called many times in the ROM Scanner. All calls to this function
     # must be cached. See comments for this function in the Scraper abstract class.
+
+    @staticmethod
+    def _validated_game_details(json_data, candidate_id):
+        if not isinstance(json_data, dict):
+            return None
+
+        entry = json_data.get(str(candidate_id))
+
+        if not isinstance(entry, dict):
+            return None
+
+        if entry.get('success') is not True:
+            return None
+
+        data = entry.get('data')
+
+        if not isinstance(data, dict) or not data:
+            return None
+
+        if 'steam_appid' in data:
+            app_id = data['steam_appid']
+
+            if type(app_id) not in (int, str):
+                return None
+
+            if str(app_id) != str(candidate_id):
+                return None
+
+        return data
+
+    def _get_validated_game_details(self, status_dic):
+        candidate_id = self.candidate['id']
+
+        if self._check_disk_cache(
+            Scraper.CACHE_METADATA, self.cache_key
+        ):
+            cached = self._retrieve_from_disk_cache(
+                Scraper.CACHE_METADATA, self.cache_key
+            )
+
+            data = self._validated_game_details(
+                cached, candidate_id
+            )
+
+            if data is not None:
+                self.logger.debug(
+                    'Validated Steam metadata cache hit'
+                )
+                return data
+
+            self.logger.warning(
+                'Discarding invalid Steam metadata cache entry'
+            )
+
+            self._delete_from_disk_cache(
+                Scraper.CACHE_METADATA, self.cache_key
+            )
+
+        url = SteamScraper.URL_GameDetails.format(candidate_id)
+
+        response = self._retrieve_URL_as_JSON(
+            url, status_dic
+        )
+
+        if not status_dic['status']:
+            return None
+
+        data = self._validated_game_details(
+            response, candidate_id
+        )
+
+        if data is None:
+            self._handle_error(
+                status_dic,
+                'Steam returned invalid or unavailable game details.'
+            )
+            return None
+
+        self._dump_json_debug(
+            'Steam_get_metadata.json', response
+        )
+
+        self._update_disk_cache(
+            Scraper.CACHE_METADATA,
+            self.cache_key,
+            response
+        )
+
+        return data
+
     def get_metadata(self, status_dic):
         # --- If scraper is disabled return immediately and silently ---
         if self.scraper_disabled:
             self.logger.debug('Scraper disabled. Returning empty data.')
             return self._new_gamedata_dic()
 
-        # --- Check if search term is in the cache ---
-        if self._check_disk_cache(Scraper.CACHE_METADATA, self.cache_key):
-            self.logger.debug(f'Metadata cache hit "{self.cache_key}"')
-            json_data = self._retrieve_from_disk_cache(Scraper.CACHE_METADATA, self.cache_key)
-        else:
-            # --- Request is not cached. Get online data and introduce in the cache ---
-            self.logger.debug(f'Metadata cache miss "{self.cache_key}"')
-            id = self.candidate['id']
-            url = SteamScraper.URL_GameDetails.format(id)
-            json_data = self._retrieve_URL_as_JSON(url, status_dic)
-            if not status_dic['status']:
-                return None
-            self._dump_json_debug('Steam_get_metadata.json', json_data)
-            # --- Put metadata in the cache ---
-            self.logger.debug(f'Adding to metadata cache "{self.cache_key}"')
-            self._update_disk_cache(Scraper.CACHE_METADATA, self.cache_key, json_data)
+        candidate_id = self.candidate['id']
 
-        # --- Parse game page data ---
-        self.logger.debug('Parsing game metadata...')
-        online_data = json_data[id]['data']
+        online_data = self._get_validated_game_details(status_dic)
+        if online_data is None:
+            return None
         gamedata = self._new_gamedata_dic()
         gamedata['title'] = self._parse_metadata_title(online_data)
         gamedata['year'] = self._parse_metadata_year(online_data)
@@ -182,23 +258,9 @@ class SteamScraper(Scraper):
         candidate_id = self.candidate['id']
         self.logger.debug(f'Getting assets {asset_info_id} for candidate ID "{candidate_id}"')
 
-        # --- Check if search term is in the cache ---
-        if self._check_disk_cache(Scraper.CACHE_METADATA, self.cache_key):
-            self.logger.debug(f'Metadata cache hit "{self.cache_key}"')
-            json_data = self._retrieve_from_disk_cache(Scraper.CACHE_METADATA, self.cache_key)
-        else:
-            # --- Request is not cached. Get online data and introduce in the cache ---
-            self.logger.debug(f'Metadata cache miss "{self.cache_key}"')
-            url = SteamScraper.URL_GameDetails.format(candidate_id)
-            json_data = self._retrieve_URL_as_JSON(url, status_dic)
-            if not status_dic['status']:
-                return None
-            self._dump_json_debug('Steam_get_metadata.json', json_data)
-            # --- Put metadata in the cache ---
-            self.logger.debug(f'Adding to metadata cache "{self.cache_key}"')
-            self._update_disk_cache(Scraper.CACHE_METADATA, self.cache_key, json_data)
-
-        online_data = json_data[candidate_id]['data']
+        online_data = self._get_validated_game_details(status_dic)
+        if online_data is None:
+            return None
         assets_list = []
 
         if asset_info_id == constants.ASSET_BOXFRONT_ID:
@@ -329,17 +391,280 @@ class SteamScraper(Scraper):
 
         return url, url_log
 
+    @staticmethod
+    def _detect_artwork_extension(payload):
+        """Identify and validate the actual downloaded image format."""
+        from akl.bulk_artwork import validate_artwork_image
+
+        if not isinstance(payload, bytes) or not payload:
+            raise ValueError("Empty Steam artwork response.")
+
+        if payload.startswith(b"\x89PNG\r\n\x1a\n"):
+            extension = "png"
+        elif payload.startswith(b"\xff\xd8\xff"):
+            extension = "jpg"
+        elif payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
+            extension = "webp"
+        elif payload[:6] in (b"GIF87a", b"GIF89a"):
+            extension = "gif"
+        elif payload.startswith(b"BM"):
+            extension = "bmp"
+        else:
+            raise ValueError("Unsupported Steam artwork format.")
+
+        validate_artwork_image(payload, extension)
+        return extension
+
+    def _prepare_artwork_payload(self, image_url):
+        """Retrieve one bounded image without publishing any artwork."""
+        from urllib.parse import urlsplit
+        from time import monotonic
+
+        maximum_bytes = 32 * 1024 * 1024
+
+        if not isinstance(image_url, str) or not image_url:
+            raise ValueError("Invalid Steam artwork URL.")
+
+        if any(character in image_url for character in (
+                chr(13), chr(10), chr(0))):
+            raise ValueError("Invalid Steam artwork URL.")
+
+        parts = urlsplit(image_url)
+        host = parts.hostname or ""
+
+        if (
+            parts.scheme != "https"
+            or not (
+                host == "steamstatic.com"
+                or host.endswith(".steamstatic.com")
+                or host == "akamaihd.net"
+                or host.endswith(".akamaihd.net")
+            )
+            or parts.username is not None
+            or parts.password is not None
+            or parts.port not in (None, 443)
+        ):
+            raise ValueError("Unrecognized Steam artwork endpoint.")
+
+        deadline = monotonic() + 60
+
+        with requests.get(
+            image_url,
+            timeout=(10, 20),
+            stream=True,
+            allow_redirects=False,
+        ) as response:
+
+            if response.status_code != 200:
+                raise ValueError("Steam artwork request failed.")
+
+            content_length = response.headers.get("Content-Length")
+
+            if content_length is not None:
+                length = int(content_length)
+                if length <= 0 or length > maximum_bytes:
+                    raise ValueError("Invalid Steam artwork response size.")
+
+            data = bytearray()
+
+            for chunk in response.iter_content(chunk_size=65536):
+
+                if monotonic() > deadline:
+                    raise ValueError("Steam artwork download timed out.")
+
+                if len(data) + len(chunk) > maximum_bytes:
+                    raise ValueError("Steam artwork exceeds size limit.")
+
+                data.extend(chunk)
+
+            if monotonic() > deadline:
+                raise ValueError("Steam artwork download timed out.")
+
+        payload = bytes(data)
+        extension = self._detect_artwork_extension(payload)
+
+        return image_url, extension, payload
+
+    def _take_prepared_artwork(self, image_url):
+        """Consume only the payload belonging to this exact URL."""
+        prepared = getattr(self, "_prepared_artwork", None)
+        self._prepared_artwork = None
+
+        if prepared is None or prepared[0] != image_url:
+            return None
+
+        return prepared
+
+    def fetch_prepared_bulk_artwork(self, image_url, extension):
+        """Consume the validated image for one authorized bulk download."""
+        prepared = self._take_prepared_artwork(image_url)
+
+        if prepared is None:
+            raise ValueError("Prepared Steam artwork is unavailable.")
+
+        if prepared[1] != extension:
+            raise ValueError("Prepared Steam artwork format changed.")
+
+        return prepared[2], 200
+
+    def discard_prepared_bulk_artwork(self):
+        """Release unused artwork after staging, skipping or cancellation."""
+        self._prepared_artwork = None
+
     def resolve_asset_URL_extension(self, selected_asset, image_url, status_dic):
+        self._prepared_artwork = None
+
         if selected_asset['asset_ID'] == constants.ASSET_TRAILER_ID:
             return "strm"
-        return io.get_URL_extension(image_url)
+
+        try:
+            prepared = self._prepare_artwork_payload(image_url)
+        except (requests.RequestException, ValueError, OSError) as error:
+            self.logger.warning(
+                "Cannot prepare Steam artwork (%s).",
+                type(error).__name__,
+            )
+            return ""
+
+        self._prepared_artwork = prepared
+        return prepared[1]
+
+    @staticmethod
+    def _is_streaming_trailer(image_url):
+        from urllib.parse import urlsplit
+        return urlsplit(image_url).path.lower().endswith(
+            (".mp4", ".webm", ".m3u8", ".mpd")
+        )
+
+    @staticmethod
+    def _require_destination_extension(image_local_path, extension):
+        import os
+        suffix = os.path.splitext(image_local_path.path_tr)[1].lower().lstrip(".")
+        if suffix == "jpeg":
+            suffix = "jpg"
+        if suffix != extension:
+            raise ValueError("Steam artwork destination format mismatch.")
+
+    def _validated_download_payload(self, image_url, image_local_path):
+        prepared = self._take_prepared_artwork(image_url)
+        if prepared is None:
+            if self._is_streaming_trailer(image_url):
+                self._require_destination_extension(image_local_path, "strm")
+                if (not image_url.startswith(("https://", "http://"))
+                        or any(c in image_url for c in (chr(13), chr(10), chr(0)))):
+                    raise ValueError("Invalid streaming trailer URL.")
+                return None
+            prepared = self._prepare_artwork_payload(image_url)
+        self._require_destination_extension(image_local_path, prepared[1])
+        return prepared
 
     def download_image(self, image_url, image_local_path: io.FileName):
-        if any(ext in image_url.lower() for ext in (
-                '.mp4', '.webm', '.m3u8', '.mpd')):
-            image_local_path.saveStrToFile(image_url)
+        prepared = self._validated_download_payload(image_url, image_local_path)
+
+        if prepared is not None:
+            image_local_path.open("wb")
+            try:
+                image_local_path.write(prepared[2])
+            finally:
+                image_local_path.close()
+
             return image_local_path
-        return super(SteamScraper, self).download_image(image_url, image_local_path)
+
+        image_local_path.saveStrToFile(image_url)
+        return image_local_path
+
+    def download_image_staged(self, image_url, image_local_path):
+        """Write prepared artwork or streaming trailers into staging."""
+        import os
+
+        prepared = self._validated_download_payload(image_url, image_local_path)
+
+        if prepared is not None:
+            payload = prepared[2]
+            destination = image_local_path.path_tr
+
+            if not os.path.isabs(destination):
+                raise ValueError("Artwork requires a native staging path.")
+
+            if os.path.lexists(destination):
+                raise FileExistsError("Artwork staging destination exists.")
+
+            created = False
+
+            try:
+                with open(destination, "xb") as handle:
+                    created = True
+
+                    if handle.write(payload) != len(payload):
+                        raise IOError("Incomplete artwork staging write.")
+
+                    handle.flush()
+                    os.fsync(handle.fileno())
+
+                with open(destination, "rb") as handle:
+                    if handle.read() != payload:
+                        raise IOError("Artwork staging verification failed.")
+
+            except BaseException:
+                if created:
+                    try:
+                        os.unlink(destination)
+                    except OSError:
+                        self.logger.warning(
+                            "Artwork staging cleanup failed."
+                        )
+                raise
+
+            return image_local_path
+
+        destination = image_local_path.path_tr
+
+        if not os.path.isabs(destination):
+            raise ValueError(
+                "Streaming trailer requires a native staging path."
+            )
+
+        if os.path.lexists(destination):
+            raise FileExistsError(
+                "Streaming trailer staging destination already exists."
+            )
+
+        if (
+            not image_url.startswith(("https://", "http://"))
+            or any(character in image_url for character in (chr(13), chr(10), chr(0)))
+        ):
+            raise ValueError("Invalid streaming trailer URL.")
+
+        payload = image_url.encode("utf-8")
+        created = False
+
+        try:
+            with open(destination, "xb") as handle:
+                created = True
+
+                if handle.write(payload) != len(payload):
+                    raise IOError("Incomplete streaming trailer write.")
+
+                handle.flush()
+                os.fsync(handle.fileno())
+
+            with open(destination, "rb") as handle:
+                if handle.read() != payload:
+                    raise IOError(
+                        "Streaming trailer verification failed."
+                    )
+
+        except BaseException:
+            if created:
+                try:
+                    os.unlink(destination)
+                except OSError:
+                    self.logger.warning(
+                        "Streaming trailer staging cleanup failed."
+                    )
+            raise
+
+        return image_local_path
 
     # --- Retrieve list of games ---
     def _search_candidates(self, search_term: str, status_dic):
@@ -352,8 +677,47 @@ class SteamScraper(Scraper):
         if not status_dic['status']:
             return None
         
-        # If no games were found status_dic['status'] is True and json_data is None.
-        # Return empty list of candidates.
+        # An empty list is a valid no-match response.
+        # Null or malformed responses are retrieval errors.
+        if not isinstance(json_data, list):
+            self._handle_error(
+                status_dic,
+                'Steam returned an invalid search response.'
+            )
+            return None
+
+        for item in json_data:
+            if not isinstance(item, dict):
+                self._handle_error(
+                    status_dic,
+                    'Steam returned an invalid search result.'
+                )
+                return None
+
+            title = item.get('name')
+            app_id = item.get('appid')
+
+            valid_id = (
+                (type(app_id) is int and app_id > 0)
+                or (
+                    type(app_id) is str
+                    and app_id.isascii()
+                    and app_id.isdecimal()
+                    and app_id.strip('0') != ''
+                )
+            )
+
+            if (
+                not isinstance(title, str)
+                or not title.strip()
+                or not valid_id
+            ):
+                self._handle_error(
+                    status_dic,
+                    'Steam returned an invalid search result.'
+                )
+                return None
+
         self._dump_json_debug('Steam_get_candidates.json', json_data)
 
         # --- Parse game list ---
@@ -424,13 +788,24 @@ class SteamScraper(Scraper):
         return plot_str
 
     def _parse_metadata_rating(self, online_data):
-        if 'metacritic' in online_data and online_data['metacritic'] is not None:
-            score = online_data['metacritic']['score']
-            score = int(score) / 100
-        else:
-            score = constants.DEFAULT_META_RATING
+        metacritic = online_data.get('metacritic')
+        if not isinstance(metacritic, dict):
+            return constants.DEFAULT_META_RATING
 
-        return score
+        score = metacritic.get('score')
+        if type(score) is str:
+            if not score.isascii() or not score.isdecimal():
+                return constants.DEFAULT_META_RATING
+            try:
+                score = int(score)
+            except ValueError:
+                return constants.DEFAULT_META_RATING
+
+        if type(score) is not int or not 0 <= score <= 100:
+            return constants.DEFAULT_META_RATING
+
+        # AKL ratings use whole numbers on a 0-10 scale.
+        return (score + 5) // 10
 
     def _parse_metadata_tags(self, online_data: dict) -> list:
         tags = []

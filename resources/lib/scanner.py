@@ -122,12 +122,67 @@ class SteamScanner(RomScannerStrategy):
         self.progress_dialog.updateProgress(80)
         
         if http_code != 200:
-            self.logger.warning("Failure while retrieving json web data")
-            kodi.notify_warn("Failure retrieving web data")
-            return []
+            self.logger.error(
+                'Steam API request failed with HTTP status %s. '
+                'Aborting scan to protect existing ROM records.',
+                http_code
+            )
+            kodi.notify_warn(
+                'Steam library scan failed. Existing games have been preserved.'
+            )
+            raise RuntimeError(
+                'Steam API request failed with HTTP status {}'.format(http_code)
+            )
 
-        games = json_body['response']['games']
+        if not isinstance(json_body, dict):
+            raise ValueError('Invalid Steam API response: expected JSON object')
+
+        response = json_body.get('response')
+        if not isinstance(response, dict):
+            raise ValueError('Invalid Steam API response: missing response object')
+
+        game_count = response.get('game_count')
+        if type(game_count) is not int or game_count < 0:
+            raise ValueError('Invalid Steam API response: invalid game_count')
+
+        games = response.get('games', [])
+        if not isinstance(games, list):
+            raise ValueError('Invalid Steam API response: games must be a list')
+
         num_games = len(games)
+        if num_games != game_count:
+            raise ValueError(
+                'Incomplete Steam API response: expected {} games, received {}'.format(
+                    game_count, num_games
+                )
+            )
+
+        seen_app_ids = set()
+        for index, game in enumerate(games):
+            if not isinstance(game, dict):
+                raise ValueError(
+                    'Invalid Steam game entry at index {}'.format(index)
+                )
+
+            app_id = game.get('appid')
+            if type(app_id) is not int or app_id <= 0:
+                raise ValueError(
+                    'Invalid Steam appid at index {}'.format(index)
+                )
+
+            name = game.get('name')
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(
+                    'Invalid Steam game name at index {}'.format(index)
+                )
+
+            if app_id in seen_app_ids:
+                raise ValueError(
+                    'Duplicate Steam appid in API response: {}'.format(app_id)
+                )
+
+            seen_app_ids.add(app_id)
+
         launcher_report.write(f'  Library scanner found {num_games} games')
         
         self.progress_dialog.endProgress()
@@ -146,13 +201,13 @@ class SteamScanner(RomScannerStrategy):
             
         self.progress_dialog.startProgress('Checking for dead ROMs ...', num_roms)
         
-        candidate_steam_ids = set(c.get_app_id() for c in candidates)
+        candidate_steam_ids = set(str(c.get_app_id()) for c in candidates)
         for rom in reversed(roms):
             steam_id = rom.get_scanned_data_element('steamid')
             self.logger.info('Searching ID#{}'.format(steam_id))
             self.progress_dialog.updateProgress(i)
             
-            if steam_id not in candidate_steam_ids:
+            if str(steam_id) not in candidate_steam_ids:
                 self.logger.info('Not found. Marking as dead: #{} {}'.format(steam_id, rom.get_name()))
                 roms.remove(rom)
                 dead_roms.append(rom)
@@ -175,12 +230,12 @@ class SteamScanner(RomScannerStrategy):
         launcher_report.write('Processing games ...')
         num_items_checked = 0
         
-        steamIdsAlreadyInSource = set(rom.get_scanned_data_element('steamid') for rom in roms)
+        steamIdsAlreadyInSource = set(str(rom.get_scanned_data_element('steamid')) for rom in roms)
 
         for candidate in sorted(candidates, key=lambda c: c.get_sort_value()):
             
             steam_candidate: SteamCandidate = candidate
-            steamId = steam_candidate.get_app_id()
+            steamId = str(steam_candidate.get_app_id())
             
             self.logger.debug('Searching {} with #{}'.format(steam_candidate.get_name(), steamId))
             self.progress_dialog.updateProgress(num_items_checked, steam_candidate.get_name())

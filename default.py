@@ -66,6 +66,9 @@ def run_plugin():
         configure_scanner(addon_args)
     elif addon_args.get_command() == addons.AklAddonArguments.SCRAPE:
         run_scraper(addon_args)
+    elif addon_args.get_command() == addons.AklAddonArguments.SCRAPE_BULK:
+        from akl.bulk_provider import run_bulk_scraper_with_outcome
+        run_bulk_scraper_with_outcome(addon_args, SteamScraper)
     elif addon_args.args.cmd == "update-settings":
         update_plugin_settings()
     else:
@@ -165,22 +168,50 @@ def scan_for_roms(args: addons.AklAddonArguments):
         args.get_webserver_port(),
         progress_dialog)
         
-    scanner.scan()
-    progress_dialog.endProgress()
+    try:
+        scan_succeeded = scanner.scan()
+    except Exception:
+        logger.exception('Steam scan raised an exception.')
+        scan_succeeded = False
+    finally:
+        progress_dialog.endProgress()
+
+    if scan_succeeded is not True:
+        logger.warning('Steam scan canceled or failed. No ROM changes submitted.')
+        kodi.notify_warn('Steam scan did not complete. Existing games preserved.')
+
+        scan_operation_id = args.get_scan_operation_id()
+        if scan_operation_id is not None:
+            try:
+                scanner.report_scan_failure(scan_operation_id)
+            except Exception:
+                logger.exception('Failed to report Steam scan failure to AKL.')
+
+        return
     
     logger.debug('scan_for_roms(): Finished scanning')
     
     amount_dead = scanner.amount_of_dead_roms()
     if amount_dead > 0:
-        logger.info('scan_for_roms(): {} roms marked as dead'.format(amount_dead))
-        scanner.remove_dead_roms()
+        logger.warning(
+            'scan_for_roms(): {} Steam ROMs absent from API response; '
+            'preserving all records pending explicit cleanup.'.format(amount_dead)
+        )
+        kodi.notify_warn(
+            '{} Steam games were not returned by the API. '
+            'Existing AKL records were preserved.'.format(amount_dead)
+        )
         
     amount_scanned = scanner.amount_of_scanned_roms()
     if amount_scanned == 0:
         logger.info('scan_for_roms(): No roms scanned')
     else:
         logger.info('scan_for_roms(): {} roms scanned'.format(amount_scanned))
-        scanner.store_scanned_roms()
+
+    # Report successful completion even when no new ROMs were found.
+    scanner.store_scanned_roms(
+        scan_operation_id=args.get_scan_operation_id()
+    )
         
     kodi.notify('ROMs scanning done')
 
